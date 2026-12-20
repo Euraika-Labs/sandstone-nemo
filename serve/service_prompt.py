@@ -286,14 +286,24 @@ class ServicePrompt:
         if not all(images):
             _refuse_images(IMAGE_USAGE)
 
+    def count_media_tokens(self, messages, tools, kwargs, force, image_access, media):
+        """Count even an over-context prompt. No generation will consume the embeddings."""
+        self.embeddings.path = None
+        try:
+            return len(self._prompt_ids(messages, tools, self.thinking_kwargs(kwargs), force, image_access, media))
+        finally:
+            if self.embeddings.path:
+                Path(self.embeddings.path).unlink(missing_ok=True)
+                self.embeddings.path = None
+
     def _prepare(self, messages, tools, kwargs, max_new, force, image_access, image_max_tokens=None):
         media = media_of(messages)
         if not media and getattr(self.engine, "takes_text", False):
             return self._prepare_text(messages, tools, kwargs, max_new, force)
-        ids = self._prompt_ids(messages, tools, kwargs, force, image_access, media)
+        ids = self._prompt_ids(messages, tools, kwargs, force, image_access, media, image_max_tokens)
         return self._fit(ids, kwargs, max_new, force=force)
 
-    def _prompt_ids(self, messages, tools, kwargs, force, image_access, media):
+    def _prompt_ids(self, messages, tools, kwargs, force, image_access, media, image_max_tokens=None):
         images = [item["source"] for item in media if item["type"] == "image"]
         videos = [item for item in media if item["type"] == "video"]
         if images:
@@ -444,7 +454,7 @@ class ServicePrompt:
                 print(line, flush=True)
         return now
 
-    def _encode_media(self, media, images, videos, image_access) -> list:
+    def _encode_media(self, media, images, videos, image_access, image_max_tokens=None) -> list:
         """The request's images and videos read and encoded into one embeddings file in prompt order
         (self.embeddings.path); per item its result: an image's token count, a video's VideoRows."""
         if videos and getattr(self.vision, "in_engine", False):   # the engine's encoder says whether it reads video
@@ -483,12 +493,16 @@ class ServicePrompt:
                 try:
                     started = time.monotonic()
                     if not videos:
-                        self.embeddings.path, results = self.vision.encode(datas)
+                        encoded = (self.vision.encode(datas) if image_max_tokens is None
+                                   else self.vision.encode(datas, image_max_tokens))
+                        self.embeddings.path, results = encoded
                     else:
                         jobs = [(item["type"], data, None if item["type"] == "image" else
                                  {"max_tokens": self.video_max_tokens, **{k: item[k] for k in ("fps", "max_frames") if k in item}})
                                 for item, data in zip(media, datas)]
-                        self.embeddings.path, results = self.vision.encode_media(jobs)
+                        encoded = (self.vision.encode_media(jobs) if image_max_tokens is None
+                                   else self.vision.encode_media(jobs, image_max_tokens))
+                        self.embeddings.path, results = encoded
                     ms = (time.monotonic() - started) * 1000
                 except ValueError as e:                 # a refused image or video: the client gets the 400, the log says why
                     print(f"[server] error: {e}", flush=True)

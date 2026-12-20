@@ -643,7 +643,7 @@ class Vision:
             return ""
         try:
             option = f" max_tokens={max_tokens}" if max_tokens is not None else ""
-            self.proc.stdin.write(f"ENC {img} {out}{option}\n")
+            self.proc.stdin.write(f"ENC {_enc_path(img)} {_enc_path(out)}{option}\n")
             self.proc.stdin.flush()
         except (OSError, ValueError):                   # pipe broken: the sidecar stopped
             self.stopped = True
@@ -799,6 +799,7 @@ class EngineVision(Vision):
         if max_tokens is not None:
             raise ValueError("image_max_tokens requires a resident vision encoder")
         keys, datas = [], {}
+        results = {}  # key -> (verified bytes, tokens) for this request
         raw_keys = getattr(self, "raw_keys", {})
         rkeys = [hashlib.sha256(data).hexdigest()[:32] for data in images]
         need_norm = []
