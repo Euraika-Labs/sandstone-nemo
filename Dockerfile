@@ -1,0 +1,95 @@
+# syntax=docker/dockerfile:1
+#
+# Sandstone image for NVIDIA Turing (sm_75), with the Qwen3.8 engine and the
+# Python server. Build from the repository root with docker build -t sandstone .
+# The GPU is only needed to run the image through NVIDIA Container Toolkit.
+#
+# The tree inside the image is a release archive's, with the venv already
+# installed: bin/, serve/, tools/, data/ and .venv/ under one top directory. A
+# binary finds its install root as the directory above itself, and reads the
+# expert profiles from <install root>/data/profiles, execs the python of
+# <install root>/.venv for `basalt serve` and looks for the basalt-vision
+# sidecar beside itself. The top directory is the same fixed path in both stages
+# because the venv's own scripts name it absolutely.
+#
+# Mounts:
+#   /data    basalt_config.json (v2; tools/migrations/config_v1_to_v2.py converts
+#            an older file) and, since HOME is pinned there, the server's folder
+#            per model under ~/.cache/basalt: its engine log and, when the
+#            conversation disk tier is on, that tier
+#   /models  the .basalt model files
+
+ARG CUDA_TAG=13.0.2
+
+# ------------------------------------------------------------------ build stage
+FROM nvidia/cuda:${CUDA_TAG}-devel-ubuntu24.04 AS builder
+
+ARG CMAKE_CUDA_ARCHITECTURES=75
+ARG BASALT_MODELS
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates cmake g++ git ninja-build python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/basalt
+COPY . /opt/basalt/
+
+# The build makes .venv with uv (cmake/python_env.cmake) on the image's /usr/bin/python3, which the final stage has at the
+# same path: never on a Python uv would download into the builder's home, which the final stage does not copy.
+RUN set -eu; \
+    models="${BASALT_MODELS:-all}"; \
+    set --; \
+    case "${CMAKE_CUDA_ARCHITECTURES}" in \
+        75|75-*) \
+            models="${BASALT_MODELS:-qwen35}"; \
+            set -- -DSANDSTONE_TURING_VISION_FP16=ON; \
+            if [ "$models" = qwen35 ]; then \
+                set -- "$@" -DSANDSTONE_TURING_PROMPT_480=ON -DSANDSTONE_TURING_FFN_CACHE=ON; \
+            fi \
+            ;; \
+    esac; \
+    cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_CUDA_ARCHITECTURES="${CMAKE_CUDA_ARCHITECTURES}" \
+        -DBASALT_MODELS="$models" "$@"; \
+    UV_PYTHON=/usr/bin/python3 UV_PYTHON_PREFERENCE=only-system UV_PYTHON_DOWNLOADS=never \
+        cmake --build build --parallel "$(nproc)"
+
+# ----------------------------------------------------------------- final stage
+FROM nvidia/cuda:${CUDA_TAG}-runtime-ubuntu24.04
+
+# The base already carries cuBLAS, the one CUDA library the engine loads (the
+# CUDA runtime is linked into it). python3 is what the venv's python points at;
+# the FFmpeg libraries are loaded at run time for video input.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates libavcodec60 libavformat60 libavutil58 libswscale7 python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/basalt
+
+# The runtime tree: the binaries, the server and the tools it imports, the data/
+# the engine reads, the venv, and the licences.
+COPY --from=builder /opt/basalt/.venv            /opt/basalt/.venv
+COPY --from=builder /opt/basalt/bin              /opt/basalt/bin
+COPY --from=builder /opt/basalt/serve            /opt/basalt/serve
+COPY --from=builder /opt/basalt/tools            /opt/basalt/tools
+COPY --from=builder /opt/basalt/data             /opt/basalt/data
+COPY --from=builder /opt/basalt/pyproject.toml \
+                  /opt/basalt/uv.lock \
+                  /opt/basalt/
+COPY --from=builder /opt/basalt/LICENSE \
+                  /opt/basalt/THIRD_PARTY_LICENSES \
+                  /opt/basalt/
+
+ENV HOME=/data \
+    PYTHONUNBUFFERED=1 \
+    PATH=/opt/basalt/bin:$PATH
+
+# Serve the config from the /data mount, bound to 0.0.0.0 so a mapped port
+# reaches the server (loopback is the built-in default). Arguments given after
+# the image name follow the entrypoint, e.g. --api-key KEY. The served port is
+# server.port (8080) and the host mapping has to match it.
+EXPOSE 8080
+
+ENTRYPOINT ["basalt", "serve", "--config", "/data/basalt_config.json", "--host", "0.0.0.0"]
