@@ -421,7 +421,8 @@ class Options(unittest.TestCase):
             cfg.write_text(json.dumps({"models": [{"model": "m"}], "server": {"image-url-host": ["a.example", "b.example:81"], "image_dir": ["pics", "/abs"]}}))
             a = self.parse("--config", str(cfg))
             self.assertEqual(a.image_url_host, ["a.example", "b.example:81"])
-            self.assertEqual(a.image_dir, [str(Path(d).resolve() / "pics"), "/abs"])
+            # Config paths are relative to the named directory, not its symlink target.
+            self.assertEqual(a.image_dir, [str(cfg.absolute().parent / "pics"), "/abs"])
 
     def test_a_missing_directory(self):
         with self.assertRaisesRegex(ValueError, "--image-dir no-such-dir-here: not a directory"):

@@ -105,6 +105,17 @@ def body_reading(shared):
             te = self.headers.get("Transfer-Encoding", "") or ""
             return te.split(",")[-1].strip().lower() == "chunked"
 
+        def setup(self):
+            """The request's reads carry the head's deadline until its headers are in (parse_request)."""
+            super().setup()
+            self.rfile = io.BufferedReader(_Deadline(self.rfile.detach(), self.connection, time.monotonic() + HTTP_HEAD_S))
+
+        def parse_request(self):
+            try:
+                return super().parse_request()
+            finally:
+                self.rfile.raw.deadline = None
+
         def _continue_upload(self) -> None:
             if self.request_version == "HTTP/1.1" and self.headers.get("Expect", "").strip().lower() == "100-continue":
                 self.wfile.write(b"HTTP/1.1 100 Continue\r\n\r\n")

@@ -111,7 +111,7 @@ Keep this example on loopback. Configure authentication before allowing remote a
 - **Sampler:** 60 CPU-reference cases passed on each T4, including ties and mapped IDs. The sparse attention parity test passed on both RTX cards.
 - **Single stream:** 1,536/1,536 greedy tokens matched a one-token reference with the drafter loaded and expert placement frozen. Plain `--spec 0` may change placement and rounding.
 - **Four streams:** all four raw completion texts and all 1,023 captured batch token IDs matched the reference. Chat with automatic thinking limits sometimes differed. Full BF16 quality parity has not been established.
-- **Python server:** on macOS with Python 3.13, 2,527 tests passed, 669 failed and 28 were skipped both before and after the Pillow 13 upgrade. Known failures include vision caching. Treat this as a text inference preview.
+- **Python server:** on macOS with Python 3.13 and Pillow 13, `uv run --locked --all-groups python -m pytest serve/tests` reported 2,638 passed, 0 failed and 28 skipped, with 5,648 passing subtests. This suite does not establish GPU vision compatibility. Treat this as a text inference preview.
 
 <details>
 <summary>Tested executable SHA-256 fingerprints</summary>
