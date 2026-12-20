@@ -1,23 +1,17 @@
-# Contributing to Basalt for Turing
+# Contributing to Sandstone Nemo
 
-Sandstone adds a Turing main GPU backend to Basalt. This fork accepts
-changes for that backend alongside the upstream Blackwell path. See
-the [tested configuration](README.md#linux-quick-start) and report which
-GPU, build settings and model you used. Open issues and pull requests
-on Wixely/Basalt-Turing for changes specific to this fork.
+Use [this fork’s issue tracker](https://github.com/Euraika-Labs/sandstone-nemo/issues/new/choose) for SM75 reports. Search existing issues and PRs first. Read the [Code of Conduct](CODE_OF_CONDUCT.md). Report vulnerabilities [privately](SECURITY.md).
 
-The upstream guidelines follow. Their Blackwell-only scope applies to
-upstream Basalt. Keep the two implementations behind shared interfaces.
+1. Fork the repository, branch from `main` and follow the [Linux quick start](README.md#linux-quick-start).
+2. Keep changes focused. Preserve the Blackwell path and use shared interfaces. For Python changes run `uv run --locked --group test python -m pytest serve/tests` and compare failures to the same environment on `main`.
+3. For CUDA changes, run the relevant parity tests below. For documentation changes, check links and examples; GPU results are not required. Run `git diff --check`.
+4. Open a PR against `Euraika-Labs/sandstone-nemo:main`. State what you tested and what remains unverified. Never include private data, credentials, weights or unsanitized logs.
 
----
-
-# Contributing to Basalt
-
-Basalt is a local inference engine for NVIDIA Blackwell GPUs. Every rule below exists to keep its models fast and correct on that one target.
+The technical guidelines below are adapted from Basalt. Its Blackwell-specific rules refer to the upstream backend. Turing changes are in scope here.
 
 ## Scope
 
-- **CUDA on Blackwell only: sm_120, and sm_121 on the integrated Blackwell of an Arm64 machine.** No ROCm/HIP, no AMD, no Intel/SYCL/oneAPI, no Apple/Metal, no CPU-only main path (a CPU fallback is fine where the GPU path is the default, like the experts held in RAM or `--vision cpu`). The main card is this build's Blackwell, sm_120 or sm_121 on Arm64, and split and tensor need every card the same; an older NVIDIA card (Ada, Ampere, Hopper and earlier) is accepted only in a role that computes no model layers, which is the peer card holding experts or the `--vision` sidecar encoder. Each of those roles is a build option off by default that adds its own cubins and leaves the Blackwell path unchanged (`-DPEER_ADA=ON` is the shipped example). No compatibility layers or `#if` branches for anything else, and pull requests adding a non-CUDA backend will be closed.
+- **CUDA:** SM75 is the primary target of this fork. Preserve the upstream SM120/121 implementation and keep architecture-specific code behind shared interfaces. Non-CUDA backends are out of scope.
 - **Linux and Windows, x64 and Arm64, are all supported.** CI compiles and CPU-tests every one on each pull request. Windows-only issues get a `windows` label, Arm64 ones (the NEON kernels, an integrated GPU's memory) are tested on the machine: a DGX Spark (GB10) or an RTX Spark laptop (N1X).
 - **Engine code is platform-neutral.** No OS or compiler names and no raw OS calls outside the platform layer; a missing seam is added there with a Linux and a Windows body. See [platforms](docs/platforms.md).
 - **Engine log lines carry their level.** A line to stderr goes through `include/basalt/log.hpp` (`basalt::log::info`, `warn` or `error`), which writes `basalt <area>: [warning: |error: ]<text>`; the server and the terminal read the level from that marker and never from the words. A warning is a fallback or a lost function, an error is a failure or a refusal, everything else is info. `tools/check_stderr_logging.sh` fails when engine code names stderr anywhere else. Lines are terse facts (what was decided, its value, at most the flag to change it), and the text of lines the server parses does not change.
@@ -75,15 +69,7 @@ Basalt is a local inference engine for NVIDIA Blackwell GPUs. Every rule below e
 
 ## Other ways to help
 
-- Cannot contribute code? Add a benchmark run from your hardware to the community table (details in [community runs](docs/community.md)):
-  1. Run `basalt-bench --community --model PACK --submitter YourName`. It writes the row to its own file under `docs/community/runs/` ([building](docs/building.md)).
-  2. Review the file. After a hand edit, format and check it with `python3 tools/check_benchmarks.py --fix docs/community`.
-  3. Commit the new or changed file.
-  4. Open a pull request; the `community` workflow runs the same check.
-  5. Once merged, the row appears on the [runs page](https://basaltllm.com/community/).
-- Any Blackwell (sm_120) machine with spare hours helps; bigger setups help most: 96 GB+ VRAM (single large cards or multi-GPU), quad- or octa-channel DDR5.
-- A few hours of remote access to a machine speeds up development.
-- Or sponsor the project through GitHub Sponsors (the repository's Sponsor button): it pays for tokens for agentic development and for time on different hardware to test on.
+Share a benchmark through the issue selector. Include the build revision, model pack, workload, actual prompt lengths, power limits, GPU order and expert placement. Label unknown values and separate end-to-end throughput from decode speed. See [SUPPORT.md](SUPPORT.md) for help with a setup.
 
 ## License
 
