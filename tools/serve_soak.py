@@ -79,8 +79,42 @@ class Req:
         self.last = self.t0
         self.err = None
         self.done = False
+        self.ended_at = None
         self.cancelled = False
         self.expect = 200
+        self.processed = 0
+        self.context_rejected = False
+
+    def progress(self, processed, now):
+        if not self.chunks and processed > self.processed:
+            self.processed = processed
+            self.last = now
+
+
+def silence(live, now, limit):
+    """Without a first text delta the client may still be queued or reading, not stuck in decode."""
+    quiet = [q for q in live if now - q.last > limit]
+    return {"waiting_first": [q.tag for q in quiet if not q.chunks], "stuck": [q.tag for q in quiet if q.chunks]}
+
+
+def stalled_decode(q, limit):
+    # A pause can recover between monitor samples. Exclude queue time and prefill.
+    if q.chunks and q.ended_at is not None and not q.cancelled and q.ended_at - q.chunks[-1] > limit:
+        return True
+    return any(b - a > limit for a, b in zip(q.chunks, q.chunks[1:]))
+
+
+def stream_latency(reqs):
+    """Client-observed text deltas, not individual tokens or keep-alive comments. Nearest-rank percentiles."""
+    def summary(times):
+        ms = sorted(round(t * 1000, 3) for t in times)
+        n = len(ms)
+        if not n:
+            return {"n": 0}
+        return {"n": n, **{f"p{p}": ms[(p * n - 1) // 100] for p in (50, 95, 99)}, "max": ms[-1]}
+
+    return {"first_text_ms": summary(q.chunks[0] - q.t0 for q in reqs if q.chunks),
+            "chunk_gap_ms": summary(b - a for q in reqs for a, b in zip(q.chunks, q.chunks[1:]))}
 
 
 def stream(base, req, text, max_tokens, cancel_after=None, image=None, stop=None):
@@ -91,7 +125,7 @@ def stream(base, req, text, max_tokens, cancel_after=None, image=None, stop=None
         if req.kind == "openai":
             path = "/v1/chat/completions"
             body = {"model": served_model(base), "messages": [message("openai", text, image)], "max_tokens": max_tokens, "temperature": 0.7,
-                    "stream": True, "stream_options": {"include_usage": True}, "reasoning_effort": "none"}
+                    "stream": True, "return_progress": True, "stream_options": {"include_usage": True}, "reasoning_effort": "none"}
         else:
             path = "/v1/messages"
             body = {"model": served_model(base), "max_tokens": max_tokens, "temperature": 0.7, "stream": True,
@@ -112,21 +146,30 @@ def stream(base, req, text, max_tokens, cancel_after=None, image=None, stop=None
             if not line.startswith("data:"):
                 continue
             d = line[5:].strip()
-            if d == "[DONE]":
+            if req.kind == "openai" and d == "[DONE]":
                 break
             try:
                 j = json.loads(d)
             except ValueError:
                 continue
+            # A queued stream may already have sent HTTP 200 before the engine counts the prompt.
+            error = j.get("error")
+            if error and (req.kind == "openai" or j.get("type") == "error"):
+                req.err = str(error)[:200]
+                req.context_rejected = (isinstance(error, dict) and error.get("type") == "invalid_request_error"
+                                        and "exceeds the context window" in str(error.get("message", "")))
+                return
             piece = None
             if req.kind == "openai":
-                if j.get("error"):
-                    req.err = str(j["error"])[:200]
+                if j.get("prompt_progress"):
+                    req.progress(j["prompt_progress"].get("processed") or 0, time.time())
                 if j.get("usage"):
                     usage = j["usage"].get("completion_tokens")
                 for c in j.get("choices", []):
                     piece = (c.get("delta") or {}).get("content") or (c.get("delta") or {}).get("reasoning_content")
             else:
+                if j.get("type") == "message_stop":
+                    break
                 if j.get("type") == "error":
                     req.err = str(j)[:200]
                 if j.get("type") == "content_block_delta":
@@ -140,10 +183,13 @@ def stream(base, req, text, max_tokens, cancel_after=None, image=None, stop=None
                 if cancel_after and len(req.chunks) >= cancel_after:
                     req.cancelled = True
                     return
+        else:
+            req.err = req.err or "stream ended without a terminal event"
         req.tokens = usage if usage is not None else len(req.chunks)
     except Exception as e:  # noqa: BLE001
         req.err = f"{type(e).__name__}: {e}"
     finally:
+        req.ended_at = time.time()
         conn.close()
         req.done = True
 
@@ -203,6 +249,7 @@ def run_topics(a, join_timeout=120):
     if hung_threads:
         print(f"hung worker threads: {hung_threads}")
     print("requests", len(snap), "errors", errs[:10])
+    print("stream latency:", json.dumps(stream_latency(snap)))
     return 0 if not errs and not hung_threads else 1
 
 
@@ -249,7 +296,19 @@ def is_bad(q):
         return True
     if q.cancelled:
         return bool(q.err)
+    if q.expect == 400 and q.tag == "over" and q.status == 200:
+        return not q.context_rejected or bool(q.chunks or q.tokens)
     return q.status != q.expect or (q.status == 200 and bool(q.err))
+
+
+def failure_counts(reqs):
+    """Keep status evidence across a thermal stop without logging prompts or response bodies."""
+    failures = {}
+    for q in reqs:
+        if q.done and is_bad(q):
+            key = f"{q.tag}/{q.kind}/{q.status if q.status is not None else 'transport'}"
+            failures[key] = failures.get(key, 0) + 1
+    return failures
 
 
 def run_soak(a, grace_s=300, post_stop_s=2, final_sleep_s=5):
@@ -266,7 +325,8 @@ def run_soak(a, grace_s=300, post_stop_s=2, final_sleep_s=5):
         print("slots", n_slots, "per-slot context", slot_ctx, flush=True)
         ctx = slot_ctx or 65536
         img = png(seed=1)
-        target = [rnd.randint(2, 8)]
+        fixed = getattr(a, "streams", None)
+        target = fixed if fixed is not None else rnd.randint(2, 8)
 
         def launch(kind_pick):
             kind = rnd.choice(["openai", "anthropic"])
@@ -283,6 +343,7 @@ def run_soak(a, grace_s=300, post_stop_s=2, final_sleep_s=5):
                 q.expect = 400
             elif kind_pick == "image":
                 image, text, mt = img, "Describe this image in a few sentences.", 200
+            q.t0 = q.last = time.time()  # do not time the load generator's token count
             with lock:
                 reqs.append(q)
             threading.Thread(target=stream, args=(a.base, q, text, mt, cancel, image, stop), daemon=True).start()
@@ -308,9 +369,11 @@ def run_soak(a, grace_s=300, post_stop_s=2, final_sleep_s=5):
                     live = [q for q in reqs if not q.done]
                     rec["in_flight"] = len(live)
                     rec["done"] = len(reqs) - len(live)
-                    rec["bad"] = sum(1 for q in reqs if q.done and is_bad(q))
+                    failures = failure_counts(reqs)
+                    rec["bad"] = sum(failures.values())
+                    rec["failures"] = failures
                     now = time.time()
-                    rec["stuck"] = [q.tag for q in live if now - q.last > a.stuck_s and q.chunks]
+                    rec.update(silence(live, now, a.stuck_s))
                     rec["tokens"] = sum(q.tokens for q in reqs)
                 if log:
                     log.write(json.dumps(rec) + "\n")
@@ -323,9 +386,9 @@ def run_soak(a, grace_s=300, post_stop_s=2, final_sleep_s=5):
         while time.time() - t0 < a.secs:
             with lock:
                 live = sum(1 for q in reqs if not q.done)
-            if rnd.random() < 0.02:
-                target[0] = rnd.randint(2, 8)
-            if live < target[0]:
+            if fixed is None and rnd.random() < 0.02:
+                target = rnd.randint(2, 8)
+            if live < target:
                 k = pick()
                 if k in ("near", "over") and nlong[k == "over"] >= (a.secs // 600 + 1) * 2:
                     k = "chat"
@@ -357,18 +420,29 @@ def run_soak(a, grace_s=300, post_stop_s=2, final_sleep_s=5):
             print("  ", k, v)
         bad = [(q.tag, q.kind, q.status, q.err or ("timeout" if not q.done or id(q) in timed_out else None))
                for q in snap if not q.done or id(q) in timed_out or is_bad(q)]
+        stalls = sum(stalled_decode(q, a.stuck_s) for q in snap)
+        print("streams exceeding decode gap limit:", stalls)
         print("unexpected:", len(bad), bad[:10])
+        latency = {tag: stream_latency([q for q in snap if q.tag == tag]) for tag in sorted({q.tag for q in snap})}
+        print("stream latency:", json.dumps(latency))
         ser = series(snap, t0, t1, 60)
         print("total tok/s per minute:", [round(x) for x in ser])
         if final_sleep_s > 0:
             time.sleep(final_sleep_s)
+        recovered = False
         try:
-            st, sl = http_json(a.base, "/slots")
-            print("final /slots:", json.dumps(sl)[:600])
+            st, sl = http_json(a.base, "/slots", timeout=20)
+            recovered = (st == 200 and isinstance(sl, list) and len(sl) == n_slots > 0
+                         and all(isinstance(row, dict) and row.get("is_processing") is False for row in sl))
+            print("final /slots:", st, json.dumps(sl)[:600])
         except Exception as e:  # noqa: BLE001
             print("final /slots error:", e)
+        passed = bool(snap) and not bad and not stalls and recovered
+        if log:
+            log.write(json.dumps({"t": round(t1 - t0), "stream_latency": latency, "stalled_streams": stalls,
+                                  "slots_recovered": recovered, "unexpected": len(bad), "passed": passed}) + "\n")
         print("final system:", sample_system(a.pgid))
-        return 0 if not bad else 1
+        return 0 if passed else 1
     finally:
         stop.set()
         if mon is not None:
@@ -382,7 +456,7 @@ def main():
     ap.add_argument("base")
     ap.add_argument("mode", choices=["topics", "soak"])
     ap.add_argument("--secs", type=int, default=300)
-    ap.add_argument("--streams", type=int, default=4)
+    ap.add_argument("--streams", type=int, help="concurrent requests (default: topics 4, soak varies between 2 and 8)")
     ap.add_argument("--max-tokens", type=int, default=2000)
     ap.add_argument("--bin", type=int, default=30)
     ap.add_argument("--pgid", type=int, default=0, help="soak: process group of the server, for its resident memory")
@@ -390,8 +464,12 @@ def main():
     ap.add_argument("--images", action="store_true")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--sample-s", type=int, default=15)
-    ap.add_argument("--stuck-s", type=int, default=90, help="soak: seconds without a token before a stream counts as stuck")
+    ap.add_argument("--stuck-s", type=int, default=90, help="soak: fail on gaps longer than this many seconds between text chunks; report initial waits separately")
     a = ap.parse_args()
+    if a.streams is not None and a.streams < 1:
+        ap.error("--streams must be positive")
+    if a.mode == "topics" and a.streams is None:
+        a.streams = 4
     sys.exit(run_topics(a) if a.mode == "topics" else run_soak(a))
 
 
