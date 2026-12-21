@@ -59,7 +59,11 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 
 ## Prompt and decode
 
-- **Prompt:** a read longer than 320 rows with off-card experts or 32 rows with all experts on the card runs in chunks
+- **SM75 prompt:** text uses the window kernels in tiles of up to 64 rows. Sparse attention scores are processed in
+  passes of up to 16 rows. When another chat is decoding, the scheduler can still request 16-row turns. The extra
+  workspace can change automatic expert placement. Compare the actual expert counts on each card in the startup logs,
+  not just the requested limits, when checking greedy identity across builds or slot counts.
+- **Blackwell prompt:** a read longer than 320 rows with off-card experts or 32 rows with all experts on the card runs in chunks
   of up to 16,384 rows. Up to three chunks share a pass (fewer when the card has no room for the extra chunks' residual
   streams, about 0.56 GiB each, or when a full chunk cannot fit and smaller chunks share it). Each layer stages its experts
   once for the pass while each chunk keeps its own residual streams and positions.
@@ -164,7 +168,9 @@ cards that is about 550 MiB, 174 fewer experts on the peer. An explicit `--peer-
 
 - `--max-context N`: default 32,768, 1,024 up to 1,048,576 (the model's training length; there is no scaling to go past it).
 - `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
-  and not loaded.
+  and not loaded. On SM75 with one slot, a larger window (for example `--spec 12`) lets the engine verify up to
+  16 rows when text repeats earlier context. It still makes at most three neural drafts. The model checks each
+  proposed continuation and discards the suffix after the first mismatch. Wider windows need not speed up new prose.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
 
 ## Speed
