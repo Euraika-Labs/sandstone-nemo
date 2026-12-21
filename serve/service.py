@@ -225,9 +225,17 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                         cap = max_new - n
                         may_think = parser.state == "reasoning" or (
                             thinking and parser.state == "between" and not thinking_n and not answered)
-                        capped = bool(budget) and may_think and budget - thought < cap
+                        # A reply that writes its own opener is still in content before the first pick. Bound
+                        # the pass, not the sampling phase. If the engine must count the prompt to establish the
+                        # reserve, the first pick is the only one guaranteed to fit every possible budget.
+                        # Token-at-a-time engines can break exactly at the boundary without splitting plain answers.
+                        opens_thought = (soft_stops and thinking and self.dialect.reply_opens_thinking
+                                         and parser.state == "content" and not thinking_n and not answered)
+                        count_first = (opens_thought and not budget_ready and cap > 1 and self.answer_reserve(max_new) > 0
+                                       and not self.budget_opt_out(budget_req))
+                        capped = count_first or (bool(budget) and (may_think or opens_thought) and budget - thought < cap)
                         if capped:
-                            cap = max(1, budget - thought)
+                            cap = 1 if count_first else max(1, budget - thought)
                         if pin_session:
                             more = {**more, "pin_session": True}
                         if takes_stamps:
@@ -277,7 +285,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                     budget_ready = True
                                     # the pass the engine settled ends on the budget only if the budget is past its cap;
                                     # a block dialect is still "between" before its thinking block opens (same rule as may_think)
-                                    capped = bool(budget) and may_think and budget - thought >= cap
+                                    capped = count_first or (bool(budget) and (may_think or opens_thought) and budget - thought >= cap)
                                 if t is None:               # heartbeat
                                     if isinstance(ids, PromptText) and ids.n is not None and st.get("prompt_tokens") != ids.n:
                                         with self.status_lock:  # the engine has counted the prompt
@@ -459,7 +467,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                 with self.status_lock:
                                     st["prompt_ms"] = prompt_ms0
                         if drained and capped and not wrap and n - n_pass0 >= pass_cap and room_left >= 1 and not cancel.is_set():
-                            if parser.state == "reasoning" and thought >= budget and not parser.buf and not detok.pending():
+                            if budget and parser.state == "reasoning" and thought >= budget and not parser.buf and not detok.pending():
                                 wrap = True             # the budget's last token: close the thinking
                             else:                       # a split tag or character, or the thinking ended on it
                                 resumed = True

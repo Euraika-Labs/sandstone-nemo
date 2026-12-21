@@ -18,7 +18,7 @@ class ServiceFinish:
             st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids),
                       generated=0, started=time.time(), first_token=None, tool=None, tail="",
                       path=path, prompt_ms=None, decode_ms=None, decoded=None, passes=None, windows=None,
-                      window_tokens=None,
+                      window_tokens=None, drafts_offered=None, drafts_accepted=None,
                       max_tokens=max_new, slot=None, reused=None, thread=threading.get_ident(),
                       api="anthropic" if path == "/v1/messages" else "openai",
                       model=getattr(self.request_ctx, "model", None) or self.model)
@@ -32,10 +32,14 @@ class ServiceFinish:
         """Add one engine pass's windows and decode time to the request's status; the `last` records counted so far."""
         with self.status_lock:
             st["run_windows"] = st["run_tokens"] = 0
-            if isinstance(run_last, dict) and run_last is not counted_last and run_last.get("windows"):
-                # the pass's windows as the engine counted them over all its runs (solo and slot)
-                st["windows"] = (st.get("windows") or 0) + run_last["windows"]
-                st["window_tokens"] = (st.get("window_tokens") or 0) + pass_tokens
+            if isinstance(run_last, dict) and run_last is not counted_last:
+                # Each DONE covers this pass only. A short continuation may have no drafts of its own.
+                for key in ("drafts_offered", "drafts_accepted"):
+                    if run_last.get(key) is not None:
+                        st[key] = (st.get(key) or 0) + run_last[key]
+                if run_last.get("windows"):
+                    st["windows"] = (st.get("windows") or 0) + run_last["windows"]
+                    st["window_tokens"] = (st.get("window_tokens") or 0) + pass_tokens
                 counted_last = run_last
             if isinstance(run_last, dict) and run_last is not timed_last and run_last.get("decode_ms"):
                 # a request that took several passes (a thinking budget closed, answer now) decoded in all
@@ -108,6 +112,10 @@ class ServiceFinish:
         if st.get("slot") is not None:
             self.slot_last[st["slot"]] = {"ctx": seen + n, "offered": last.get("drafts_offered"),
                                           "accepted": last.get("drafts_accepted"), "at": time.time()}
+        # The slot keeps its own last pass. Request figures include continuations, even on other slots.
+        for key in ("drafts_offered", "drafts_accepted"):
+            if st.get(key) is not None:
+                last[key] = st[key]
         ft = st.get("first_token")
         ttft = ft - st["started"] if ft and st.get("started") else None
         now_done = time.time()
