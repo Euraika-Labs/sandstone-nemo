@@ -25,6 +25,12 @@ struct TestClock {
 };
 
 void prompt_windows() {
+    using basalt::program::serve::lookup_window_cap;
+    check(lookup_window_cap(4, 16, 8, true) == 8 && lookup_window_cap(4, 16, 64, true) == 16,
+          "solo lookup uses spare rows up to the verifier limit");
+    check(lookup_window_cap(4, 16, 8, false) == 4 && lookup_window_cap(1, 16, 8, true) == 1 &&
+          lookup_window_cap(3, 16, 3, true) == 3 && lookup_window_cap(4, 4, 8, true) == 4,
+          "disabled lookup, disabled speculation and ordinary windows stay unchanged");
     using basalt::program::serve::prompt_window_queue;
     struct Slot { bool active, stop; };
     std::vector<Slot> slots = {{true, false}, {false, false}};

@@ -168,6 +168,14 @@ public:
     std::optional<basalt::spec::DraftPolicy> policy;
     /// Prompt lookup (--suffix-draft) for a model whose sessions take copied drafts: the solo request's history.
     bool lookup_on() const { return o.suffix_draft > 0 && sessions_[0]->copy_drafts(); }
+    int solo_window() {
+        const int neural = session().max_window();
+#if BASALT_CUDA_CC == 75
+        if (o.batch <= 1 && o.spec > neural)
+            return lookup_window_cap(neural, session().max_verify_window(), o.spec, lookup_on());
+#endif
+        return neural;
+    }
     std::optional<basalt::spec::SuffixDrafter> sfx;
     FILE* draft_log();
 private:
@@ -206,7 +214,7 @@ public:
     // session_request.cpp
     void decode_state_begin();
     void decode_stats_begin();
-    int max_window() const { return rt_.session().max_window(); }
+    int max_window() const { return rt_.solo_window(); }
     int max_verify_window() const { return std::max({1, rt_.session().max_window(), rt_.session().max_verify_window()}); }
     int draft_window();
     int64_t most_rows() const;
@@ -269,7 +277,7 @@ public:
                 return true;
             }
         }
-        const int n = drafts_ahead(T, max_window());
+        const int n = drafts_ahead(T, rt_.session().max_window());
         bool hooked = false;
         const std::function<void()> hook = [&] { hooked = true; after_launch(); };
         rt_.session().set_draft_launch_hook(&hook);

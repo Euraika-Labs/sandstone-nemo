@@ -16,6 +16,12 @@
 
 namespace basalt::program::serve {
 
+// Solo lookup can use spare verification rows without increasing the neural chain or a batch's slot buffers.
+inline int lookup_window_cap(int neural, int verify, int requested, bool lookup) {
+    if (!lookup || neural < 2) return neural;
+    return std::max(neural, std::min(requested, verify));
+}
+
 /// The drafts to ask for the next window: up to one more than the window just verified used (at least 2), so a chained
 /// drafter's long window grows a row at a time where its drafts pay.  A block drafter makes its whole block in one pass and
 /// offers every draft of it; the drafts read back are as many as the session made.
