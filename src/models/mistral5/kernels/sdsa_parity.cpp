@@ -165,6 +165,21 @@ void test_idx_scores_parity(cudaStream_t st) {
         }
     }
 
+    // Move the same query across warp/row boundaries. A prefix-only width sweep never changes its lane group.
+    for (int first : {1, 3, 4, 7, 8, 15}) {
+        constexpr int count = 8;
+        idx_scores(d_qf + first * kH * kIdxDim, d_qw + first * kH, d_qpos + first, count, kH, kTop, strided,
+                   n_keys, d_sc_dec, n_keys, st);
+        ck(cudaStreamSynchronize(st), "idx_scores shifted");
+        const auto shifted = host(d_sc_dec, (size_t) count * n_keys);
+        for (int r = 0; r < count; ++r) {
+            const int live = qpos[(size_t) first + r] + 1;
+            if (live <= kTop) continue;
+            expect(std::memcmp(shifted.data() + r * n_keys, h_wide.data() + (first + r) * n_keys,
+                               (size_t) live * sizeof(float)) == 0, "idx_scores shifted query bit-exact vs wide");
+        }
+    }
+
     // Verify row 0 against FP64 CPU reference.
     const auto h_idx = host(cache.idx, (size_t) n_keys * kIdxRowBytes);
     const auto h_qf = host(d_qf, (size_t) kH * kIdxDim);
