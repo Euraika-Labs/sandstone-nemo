@@ -149,11 +149,15 @@ Flow SessionRequest::read_to(int64_t to) {
         if (to == n - 1)
             if (const Flow flow = read_windows(to, fw); flow != Flow::proceed) return flow;
     }
+    // A short read already fits the serving loop's window path. Leave its admission uninterrupted.
+    const int turn_rows = to - at > kWindowReadMax ? rt_.session().prefill_turn_rows() : 0;
+    const bool turn_admission = turn_rows > 0 && !geni &&
+        admission_can_yield(runtime_.admit_slot, rt_.bs.size(), ppl != nullptr, runtime_.o.prompt_cache);
     // A fresh picture may have used the first turn to encode. Its short prompt can ask again after that.
     int yield_slot = runtime_.solo_slot;
-    if (yield_slot < 0 && geni && resumed_partial) yield_slot = runtime_.admit_slot;
+    if (yield_slot < 0 && (turn_admission || (geni && resumed_partial))) yield_slot = runtime_.admit_slot;
     const bool can_yield = yield_slot >= 0 && runtime_.o.prompt_cache > 0 && ppl == nullptr &&
-                           !rt_.bs[(size_t) yield_slot].active && rt_.session().prefill_yieldable();
+                           !rt_.bs[(size_t) yield_slot].active && (turn_admission || rt_.session().prefill_yieldable());
     const auto yield_requested = [&] {
         std::lock_guard<std::mutex> lock(runtime_.in_mu);
         return prompt_yield_queue(runtime_.in_lines, yield_slot);
@@ -193,6 +197,8 @@ Flow SessionRequest::read_to(int64_t to) {
                                      : 16384;
     const bool cap_span = can_yield || blocks_.size() > 64;
     const bool one_part = to - at < rt_.session().prefill_between_min_rows();
+    // A parked turn resumes inside the already prepared span, never a new draft-vocabulary selection.
+    int64_t prepared_to = at + (turn_admission ? resumed_chunk : 0);
     while (at < to) {
         const bool has_block_in_span = next_block_ < blocks_.size() && blocks_[next_block_].at < to &&
                                        blocks_[next_block_].at + blocks_[next_block_].n_rows <= to;
@@ -279,7 +285,9 @@ Flow SessionRequest::read_to(int64_t to) {
                 at, text_end, gridded, batch_running, rt_.session().prefill_window_rows(), alone_rows,
                 rt_.session().prefill_beside_rows(), one_part, rt_.session().prefill_alone_min_rows());
             const int grid = gs.grid;
-            const int64_t end = gs.end;
+            const auto turn = plan_prompt_turn(at, gs, turn_rows, prepared_to);
+            const int64_t end = turn.end;
+            pr.prepare_tokens = turn.prepare_tokens;
             pr.tokens = ids32.data() + at;
             pr.n_tokens = (int) (end - at);
             pr.pos = at;
@@ -314,6 +322,7 @@ Flow SessionRequest::read_to(int64_t to) {
             if (failed) return Flow::error;
             if (r.ok() && give_way.tokens > 0 && !runtime_.halted()) {
                 at = base + give_way.tokens;
+                if (turn_admission) return park_admission(end - at);
                 return park_prompt(give_way.chunk_rows);
             }
             if (beside && r.ok()) progress_line("PP", end);
@@ -323,8 +332,10 @@ Flow SessionRequest::read_to(int64_t to) {
                 // a shorter request waits (BYIELD): the read gives way at this chunk's end, its part kept in its slot
                 // A lone grid can be withdrawn after its part (for example, if a room check succeeded but the
                 // prompt had to borrow expert slots). In that case finish the read without giving way.
-                if (r.ok() && grid > 0 && at < text_end &&
-                    (batch_running || rt_.session().prefill_alone_rows() > 0) && yield_admission()) return Flow::quit;
+                const bool park_turn = turn_admission && at < prepared_to && prepared_to - at > kWindowReadMax;
+                if (r.ok() && grid > 0 && (at == gs.end || park_turn) && at < text_end &&
+                    (batch_running || rt_.session().prefill_alone_rows() > 0) &&
+                    take_admission_yield()) return park_admission(park_turn ? prepared_to - at : 0);
                 if (r.ok() && at < text_end && !beside) {
                     mark_first_phase(FirstTokenTiming::Other);
                     if (!prompt_decode_windows(start, [&] { return rt_.read_window_ready(); },
@@ -430,18 +441,21 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
 }
 
 // A batch admission's read gives way to a shorter waiting request when the server asks (BYIELD <slot>): the slot keeps the
-// prompt read so far (cells and running state at `at`, a chunk boundary of the canonical grid), marked partial, and the
+// prompt read so far (cells and running state at a committed boundary), marked partial, and the
 // same request goes on from there when it is admitted again (request_restore.cpp), reading the same chunks it would have.
-bool SessionRequest::yield_admission() {
+bool SessionRequest::take_admission_yield() {
     const int b = runtime_.admit_slot;
     if (!admission_can_yield(b, runtime_.bs.size(), ppl != nullptr, runtime_.o.prompt_cache)) return false;
-    {
-        std::lock_guard<std::mutex> lk(runtime_.in_mu);
-        const std::string want = "BYIELD " + std::to_string(b);
-        auto it = std::find(runtime_.in_lines.begin(), runtime_.in_lines.end(), want);
-        if (it == runtime_.in_lines.end()) return false;
-        runtime_.in_lines.erase(it);
-    }
+    std::lock_guard<std::mutex> lk(runtime_.in_mu);
+    const std::string want = "BYIELD " + std::to_string(b);
+    auto it = std::find(runtime_.in_lines.begin(), runtime_.in_lines.end(), want);
+    if (it == runtime_.in_lines.end()) return false;
+    runtime_.in_lines.erase(it);
+    return true;
+}
+
+Flow SessionRequest::park_admission(int64_t prepared_rows) {
+    const int b = runtime_.admit_slot;
     runtime_.ckd_finish();
     BSlot& sb = runtime_.bs[(size_t) b];
     auto sfx = std::move(sb.sfx);
@@ -452,6 +466,7 @@ bool SessionRequest::yield_admission() {
     sb.cvec = runtime_.cvec_cached;
     sb.cached = true;
     sb.partial = true;
+    sb.partial_chunk = prepared_rows;
     sb.partial_from0 = read_from == 0 || resumed_from0;
     sb.partial_prompt = ids32;
     sb.partial_imgs = runtime_.req_imgs;
@@ -469,7 +484,7 @@ bool SessionRequest::yield_admission() {
     cancelled = true;
     rt_.session().end_prompt();
     basalt::log::info("basalt serve", "slot %d's read gives way at %lld of %lld tokens", b, (long long) at, (long long) n);
-    return true;
+    return Flow::quit;
 }
 
 Flow SessionRequest::complete_begin() {

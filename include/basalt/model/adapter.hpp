@@ -176,8 +176,11 @@ struct PrefillRequest : PrefillCallbacks {
     /// may leave rows further back short of its last layers.
     int64_t rows_after = -1;
     int total_tokens = 0;                ///< what the whole prompt still has to read, this part included: sizes the workspaces
+    /// For a chunk split into turns: contiguous tokens available for once-per-chunk preparation on the first turn,
+    /// zero on later turns. -1: this call is a whole chunk. Only n_tokens rows may be committed by this turn.
+    int prepare_tokens = -1;
     bool more = false;                   ///< another part follows: the workspaces stay until end_prompt()
-    PrefillYield* yield = nullptr;       ///< optional cooperative return, only when prefill_yieldable() is true
+    PrefillYield* yield = nullptr;       ///< cooperative return: yieldable reads or text admissions with turns
     int chunk_rows = 0;                  ///< the original chunk partition of a cooperatively resumed part
     bool beside = false;                 ///< other sessions' decode windows run while this reads (read_beside): the read may
                                          ///< leave them part of the card
@@ -209,6 +212,9 @@ public:
     /// The fewest rows of such a chunk that read beside the windows; a shorter chunk is read on the serving thread between
     /// rounds (a model that reads it as decode windows on the windows' scratch).
     virtual int prefill_beside_rows() const { return 1; }
+    /// A model can return control between synchronized turns of a between-rounds chunk. It prepares the
+    /// contiguous span once (prepare_tokens). A text admission can park at a committed turn. Zero: no subdivision.
+    virtual int prefill_turn_rows() const { return 0; }
     /// The fewest rows of a read beside running slots that goes in chunks between their rounds; a shorter read is one
     /// part (it stalls the running slots about as long as a chunk and its windows would). 0: every read follows the grid.
     virtual int64_t prefill_between_min_rows() const { return 0; }

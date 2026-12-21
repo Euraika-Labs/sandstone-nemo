@@ -33,7 +33,9 @@ def generate(eng: Engine, slot: int, ids: list[int], cancel_after: int = -1, ver
             reused = int(fields[1])
         elif fields[0] == "DONE":
             if cancel_after >= 0:
-                if not stopped or fields[5] != "cancel" or not cancel_after < int(fields[14]) < len(ids):
+                # PP is absolute. DONE reports the reused prefix and newly read tokens separately.
+                reached = int(fields[8]) + int(fields[14])
+                if not stopped or fields[5] != "cancel" or not cancel_after < reached < len(ids):
                     raise RuntimeError(f"the request did not stop after its root and before the end: {fields}")
             if verb == "BGEN":   # a stopped admission ends here: BADM <slot> 0
                 badm = eng.read().split()

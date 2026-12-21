@@ -80,6 +80,53 @@ void prompt_windows() {
     check(!prompt_decode_windows(start, ready, [] { return false; }), "a failed batch window ends the read");
 
     using basalt::program::serve::plan_prompt_grid;
+    using basalt::program::serve::plan_prompt_turn;
+    // A cached prefix need not end on a window boundary. Finishing the competing decode partway through
+    // a chunk must neither lose nor repeat the prompt's once-per-chunk preparation.
+    for (int initial : {0, 7, 112, 121}) {
+        for (int stop : {0, 1, 4, 100}) {
+            int64_t prepared = initial, at = initial, covered = initial;
+            int turns = 0, chunks = 0;
+            while (at < 279) {
+                const bool running = turns++ < stop;
+                const auto grid = plan_prompt_grid(at, 279, true, running, 128, 128, 999);
+                const auto turn = plan_prompt_turn(at, grid, 16, prepared);
+                check(turn.end > at && turn.end <= grid.end, "a turn makes progress inside the grid");
+                check(!running || turn.end <= at + 16, "ready slots get a turn between windows");
+                if (turn.prepare_tokens != 0) {
+                    check(at == covered, "no repeated span or gap");
+                    covered += turn.prepare_tokens < 0 ? turn.end - at : turn.prepare_tokens;
+                    check(covered == grid.end, "prepare the full contiguous span");
+                    ++chunks;
+                }
+                at = turn.end;
+            }
+            check(covered == 279 && chunks == 3, "preparation is independent of competing decodes");
+        }
+    }
+    // A cold read parks after two windows. A resumed turn can park again, and the final slot can
+    // finish before the reader reaches the end of the span that was prepared before either park.
+    {
+        int64_t at = 39, remaining = 128 - at;
+        for (bool running : {true, false}) {
+            int64_t prepared = at + remaining;
+            const auto grid = plan_prompt_grid(at, 290, true, running, 128, 256, 999);
+            const auto turn = plan_prompt_turn(at, grid, 16, prepared);
+            check(turn.prepare_tokens == 0 && turn.end == (running ? 55 : 128),
+                  "a parked turn resumes without preparing or overrunning its span");
+            at = turn.end;
+            remaining = prepared - at;
+        }
+        int64_t prepared = at;
+        const auto next = plan_prompt_turn(at, plan_prompt_grid(at, 290, true, true, 128, 128, 999), 16, prepared);
+        check(next.prepare_tokens == 128 && next.end == 144, "the next grid chunk prepares its own span");
+    }
+    for (int beside : {1, 999}) {
+        const auto grid = plan_prompt_grid(5, 270, true, true, 128, 128, beside);
+        int64_t prepared = 5;
+        const auto whole = plan_prompt_turn(5, grid, beside == 1 ? 16 : 0, prepared);
+        check(whole.end == 128 && whole.prepare_tokens == -1, "beside and non-participating models read whole chunks");
+    }
     using basalt::program::serve::PromptGridSlice;
     constexpr int kInf = 1 << 30;
     {

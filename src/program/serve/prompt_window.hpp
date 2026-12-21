@@ -101,6 +101,21 @@ struct PromptGridSlice {
     int next_n = 0;
 };
 
+/// A turn may service running decodes inside a grid chunk. The prompt stays contiguous; only the
+/// first turn prepares the full chunk, even when the last running slot ends partway through it.
+struct PromptTurn {
+    int64_t end;
+    int prepare_tokens;
+};
+
+inline PromptTurn plan_prompt_turn(int64_t at, const PromptGridSlice& chunk, int rows, int64_t& prepared_to) {
+    const int64_t end = chunk.between && rows > 0 ? std::min(chunk.end, at + rows) : chunk.end;
+    if (at < prepared_to) return {std::min(end, prepared_to), 0};
+    if (end == chunk.end) return {end, -1};
+    prepared_to = chunk.end;
+    return {end, (int) (chunk.end - at)};
+}
+
 inline bool admission_gridded(bool batch_on, int admit_slot, size_t n_slots, bool slot_idle, int prompt_cache) {
     return (batch_on || (admit_slot >= 0 && n_slots > 1 && prompt_cache > 0)) && slot_idle;
 }
