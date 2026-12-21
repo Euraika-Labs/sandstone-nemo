@@ -109,7 +109,10 @@ class EngineBatch:
                     self.last["effective_cap"] = cap_limit
                 if eff_prompt is not None:
                     self.last["effective_prompt"] = eff_prompt
-        ok = yield from self._take_control(cancel, size())
+        if stamps and "last_slot" in stamps:
+            ok = yield from self._take_control(cancel, size(), stamps=stamps)
+        else:
+            ok = yield from self._take_control(cancel, size())
         if not ok:
             return
         holding, born = True, self.gen                  # born: engine generation holding the control lines
@@ -340,8 +343,9 @@ class EngineBatch:
 
                         def ask_yield():    # a shorter request waits: the read gives way at its next chunk boundary
                             nonlocal asked
-                            if (not asked and can_yield() and yields < self.YIELDS_MAX and
-                                    self._shorter_waiting(size())):
+                            # Reserve a bounded extra turn per other slot for replies resuming after a pass.
+                            if (not asked and can_yield() and yields < self.YIELDS_MAX + self.batch - 1 and
+                                    self._shorter_waiting(size(), resume_only=yields >= self.YIELDS_MAX)):
                                 self._send(f"BYIELD {slot}")
                                 asked = True
                         for x in self._control(cancel, pending.append, idle=ask_yield, prompt_len=size()):

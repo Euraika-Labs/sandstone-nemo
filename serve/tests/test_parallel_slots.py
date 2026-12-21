@@ -101,6 +101,46 @@ class ParallelSlots(test_parallel.ParallelCase):
             self.assertIn("last_slot", stamps[i])
             self.assertEqual(stamps[i]["last_slot"][0], first[i], (i, first))
 
+    def test_live_reply_can_resume_after_the_ordinary_yield_budget(self):
+        self.start(3, slot_cache=True, continuous=True)
+        cancel, stamps = threading.Event(), {}
+        prompt = list(b"first pass")
+        reply = [t for t in self.engine.generate_batched(prompt, 8, {}, cancel, stamps=stamps) if t is not None]
+        self.assertIn("last_slot", stamps)
+        self.engine.YIELDS_MAX = 0  # simulate a long read that already gave way to ordinary arrivals
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            long_read = pool.submit(self.chat, "long " * 600, max_tokens=16)
+            self._wait_log(lambda p: p[0] == "BGEN" and int(p[2]) > 1000, "long admission")
+            list(self.engine.generate_batched(prompt + reply + [10], 8, {}, cancel, stamps=stamps))
+            long_read.result(timeout=20)
+        lines = self.log.read_text().splitlines()
+        self.assertEqual(sum(line.startswith("YIELD ") for line in lines), 1, lines)
+        self.assertFalse(any(self.engine.slot_busy))
+
+    def test_reserved_yield_requires_the_original_idle_slot(self):
+        self.start(3, slot_cache=True, continuous=True)
+        e = self.engine
+        with e.slot_cv:
+            entry = [20, 0, 0, e.gen, e.slot_epoch[0]]
+            e.wait_lens.append(entry)
+            try:
+                self.assertTrue(e._shorter_waiting(100, resume_only=True))
+                self.assertFalse(e._shorter_waiting(39, resume_only=True))
+                e.slot_busy[0] = True
+                self.assertFalse(e._shorter_waiting(100, resume_only=True))
+                e.slot_busy[0] = False
+                entry[3] -= 1
+                self.assertFalse(e._shorter_waiting(100, resume_only=True))
+                entry[3] = e.gen
+                entry[4] -= 1
+                self.assertFalse(e._shorter_waiting(100, resume_only=True))
+                del entry[2:]
+                self.assertFalse(e._shorter_waiting(100, resume_only=True))
+                self.assertTrue(e._shorter_waiting(100))
+            finally:
+                e.slot_busy[0] = False
+                e.wait_lens.remove(entry)
+
     def test_next_turn_goes_back_to_its_slot(self):
         self.start(2)
         a = list(b"conversation A, first turn")
