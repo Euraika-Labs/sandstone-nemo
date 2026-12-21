@@ -24,7 +24,7 @@ namespace bk = basalt::kernels;
 void Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0) {
     const int slot = (int) (stage_n_++ % kStage);
     core::window_sync::host_sync(stage_ev_[slot]);
-    int32_t* io = io_h_ + (size_t) slot * 2 * kRows;
+    int32_t* io = io_h_ + (size_t) slot * 2 * kWorkRows;
     for (int i = 0; i < rows; ++i) {
         io[i] = tokens ? tokens[i] : 0;
         io[w.R + i] = (int32_t) (pos0 + i);
@@ -42,7 +42,7 @@ bool Session::check(std::string& err) {
     return true;
 }
 
-// A window of `rows` rows at pos0 (rows <= kRows): its graph by shape, launched once its staging is out. `embeds`
+// A window of `rows` rows at pos0 (rows <= kWorkRows): its graph by shape, launched once its staging is out. `embeds`
 // (device rows) stand in for the tokens' embeddings, launched direct.
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err) {
     TierExperts* ex = m_.experts();
@@ -126,22 +126,22 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     const size_t sf = (size_t) s.heads * kGdpV * kGdpK;
     mx8(w, b.gdp.in, w.xa, rows, w.proj, !xq);
     const bool batch = !segs_.empty();
-    float* ab = window && !batch ? rec_ab_ + (size_t) b.state * kRows * abw : w.ab;
+    float* ab = window && !batch ? rec_ab_ + (size_t) b.state * kWorkRows * abw : w.ab;
     const int64_t lab = window ? abw : abw + (int64_t) s.heads * s.rec_n();   // a prompt slice's rows keep their inner products after the decays
     bf16(b.gdp.ab.w, abw, E, w.xa, rows, ab, lab);
     float* st = gs_ + (size_t) b.state * sf;
     float* cst = gconv_ + (size_t) b.state * (s.conv - 1) * cc;
     if (window) {
         if (batch) {   // every segment in one launch each, on its own session's history, records and states
-            const GdpOff off{(int64_t) b.state * (s.conv - 1) * cc, (int64_t) b.state * kRows * cc, (int64_t) b.state * kRows * abw,
+            const GdpOff off{(int64_t) b.state * (s.conv - 1) * cc, (int64_t) b.state * kWorkRows * cc, (int64_t) b.state * kWorkRows * abw,
                              (int64_t) b.state * (int64_t) sf};
             const int nseg = (int) segs_.size();
             gdp_conv_prep_segs(w.proj, P, b.gdp.conv, rows, s, w.ab, abw, b.gdp.a_log, b.gdp.dt_bias, m_.batch().gseg, nseg, off,
                                stream_);
             gdp_scan_segs(abw, s, w.go, m_.batch().gseg, nseg, off, stream_);
         } else {
-            float* in = rec_in_ + (size_t) b.state * kRows * cc;
-            float* conv = rec_conv_ + (size_t) b.state * kRows * cc;
+            float* in = rec_in_ + (size_t) b.state * kWorkRows * cc;
+            float* conv = rec_conv_ + (size_t) b.state * kWorkRows * cc;
             // the records keep the inputs and the prepared rows
             gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, conv, in, ab, abw, b.gdp.a_log, b.gdp.dt_bias, stream_);
             gdp_scan(conv, ab, abw, st, gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);

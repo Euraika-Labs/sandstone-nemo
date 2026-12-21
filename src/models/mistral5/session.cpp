@@ -102,9 +102,9 @@ void lay_own(Own& o, const Geometry& g, A&& a) {
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     const int64_t sf = (int64_t) g.gdp.heads * kGdpV * kGdpK;
     o.gs = f(ng * sf), o.gs_win = f(ng * sf), o.gconv = f((int64_t) ng * (g.gdp.conv - 1) * cc);
-    o.rec_in = f((int64_t) ng * kRows * cc), o.rec_conv = f((int64_t) ng * kRows * cc), o.rec_ab = f((int64_t) ng * kRows * ab);
+    o.rec_in = f((int64_t) ng * kWorkRows * cc), o.rec_conv = f((int64_t) ng * kWorkRows * cc), o.rec_ab = f((int64_t) ng * kWorkRows * ab);
     o.logits = f((int64_t) kRows * g.n_vocab);
-    o.tap = f(kRows * E), o.h_last = f(E);
+    o.tap = f(kWorkRows * E), o.h_last = f(E);
     o.pick = (int32_t*) a(4 * 32);
 }
 
@@ -208,7 +208,7 @@ uint64_t batch_bytes(const Geometry& g, int rows, int64_t context) {
         return mark;
     };
     Work w;
-    lay_work(w, g, kRows, context, count);   // a session window's
+    lay_work(w, g, kWorkRows, context, count, kWorkRows > kRows);   // a session window's
     Drafts d;
     lay_drafts(d, g, context, count);
     count(lp_floats(g) * 4);
@@ -238,7 +238,7 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
     b.shared.set_slots(slots);
     bool ok = true;
     const auto a = [&](size_t n) { return core::device_take(b.bufs, n, ok); };
-    lay_work(b.solo, g, kRows, context, a);
+    lay_work(b.solo, g, kWorkRows, context, a, kWorkRows > kRows);
     if (mtp) lay_drafts(b.draft, g, context, a);
     b.lp = (float*) a(lp_floats(g) * 4);
     if (ok && rows > 0) {
@@ -354,13 +354,13 @@ bool Session::init(std::string& err) {
     gs_floats_ = (size_t) g_.gdp_layers() * g_.gdp.heads * kGdpV * kGdpK;
     logits_ = o.logits, lp_ = m_.batch().lp, tap_ = o.tap, h_last_ = o.h_last, pick_ = o.pick;
     void* h = nullptr;
-    if (cudaHostAlloc(&h, (size_t) kStage * 2 * kRows * 4 + 32 * 4, cudaHostAllocDefault) != cudaSuccess) {
+    if (cudaHostAlloc(&h, (size_t) kStage * 2 * kWorkRows * 4 + 32 * 4, cudaHostAllocDefault) != cudaSuccess) {
         err = "cannot pin the staging";
         return false;
     }
     pinned_.push_back(h);
     io_h_ = (int32_t*) h;
-    pick_h_ = io_h_ + (size_t) kStage * 2 * kRows;
+    pick_h_ = io_h_ + (size_t) kStage * 2 * kWorkRows;
     if (m_.mtp()) {
         if (cudaHostAlloc(&h, 64 * 4 + (size_t) kMaxDrafts * bk::kLogprobStride * 4, cudaHostAllocDefault) != cudaSuccess) {
             err = "cannot pin the drafter's staging";
@@ -421,10 +421,10 @@ bool Session::settle(int64_t pos, std::string& err) {
     } else {
         for (const BlockWeights& b : m_.blocks())
             if (b.b.kind == Kind::Gdp)
-                gdp_scan(rec_conv_ + (size_t) b.state * kRows * cc, rec_ab_ + (size_t) b.state * kRows * abw, abw,
+                gdp_scan(rec_conv_ + (size_t) b.state * kWorkRows * cc, rec_ab_ + (size_t) b.state * kWorkRows * abw, abw,
                          gs_ + (size_t) b.state * sf, gs_ + (size_t) b.state * sf, n, gs, nullptr, stream_);
     }
-    gdp_conv_commit(rec_in_, cc, (int64_t) kRows * cc, gconv_, g_.gdp_layers(), n, gs, stream_);
+    gdp_conv_commit(rec_in_, cc, (int64_t) kWorkRows * cc, gconv_, g_.gdp_layers(), n, gs, stream_);
     if (m_.mtp()) {
         // the rows whose next token is known: the row before the window (h_last_) and the kept rows but the last
         const int64_t from = std::max(mtp_next_, win_pos_ - 1), to = win_pos_ + n - 1;   // [from, to)

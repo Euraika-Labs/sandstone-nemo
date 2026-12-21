@@ -20,6 +20,14 @@
 
 namespace basalt::models::mistral5 {
 
+// A prompt tile can use more workspace than a reversible decode window. Keep verification and scheduling caps separate.
+#if BASALT_CUDA_CC == 75
+constexpr int kWorkRows = 64;
+#else
+constexpr int kWorkRows = kRows;
+#endif
+static_assert(kWorkRows >= kRows && kWorkRows <= kBatchCap);
+
 constexpr int64_t kDefaultContext = 32768;
 constexpr int kMaxSecondCards = 5;   // --gpu-mode peer: the experts' blocks of layers on up to five cards beside the main one
 /// MTP drafts after an anchor at most (the pack's depth caps it).
@@ -130,7 +138,7 @@ public:
     /// most kBatchCap); 0 with one slot. The experts' hand-off (TierExperts) and the peer's take this many rows.
     int batch_rows() const { return batch_rows_; }
     /// The rows a window of any kind holds at most: the hand-off's size.
-    int window_rows() const { return batch_rows_ > kRows ? batch_rows_ : kRows; }
+    int window_rows() const { return batch_rows_ > kWorkRows ? batch_rows_ : kWorkRows; }
     /// What every session shares: one stream (so a slot's work never runs beside another's on the shared buffers), the
     /// prompt path, the batch window's scratch and graphs. Made with the first session.
     cudaStream_t stream() const { return stream_; }

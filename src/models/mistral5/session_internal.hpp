@@ -82,7 +82,7 @@ struct Drafts {
     int pending = 0;
 };
 
-/// What every session's work shares (they run on one stream, one call at a time): a session window's scratch (kRows rows),
+/// What every session's work shares (they run on one stream, one call at a time): a session window's scratch (kWorkRows rows),
 /// the drafter's chain scratch, the log probabilities' scratch; and the batch window's: the forward's rows, the head's logits
 /// of every row, the pinned staging of the rows' tokens and positions, the graphs by composition.
 struct BatchScratch {
@@ -209,7 +209,7 @@ private:
     void stage_row_kv(int slot, bool mtp);
     /// Whether `rows` rows run the prompt path's products: a prompt chunk's, never a window's (a batch window's rows run
     /// the window kernels at any count, each row bitwise what it is alone).
-    bool prompt_rows(int rows) const { return rows > kRows && segs_.empty(); }
+    bool prompt_rows(int rows) const { return rows > kWorkRows && segs_.empty(); }
     static model::Result stale() {
         return {model::Status::Error, "mistral5: a failed read left the conversation's state unknown: start it over"};
     }
@@ -273,7 +273,7 @@ private:
     std::vector<SdsaCache> caches_;           // [sparse attention layer]
     SdsaCache mtp_cache_;
     // the DeltaProduct states: kept ([layer][heads][V][K]), a window's after its last row, its convolution histories
-    // ([layer][conv - 1][conv_cols]); a window's rows' inputs, convolutions and decays ([layer][kRows][...])
+    // ([layer][conv - 1][conv_cols]); a window's rows' inputs, convolutions and decays ([layer][kWorkRows][...])
     float *gs_ = nullptr, *gs_win_ = nullptr, *gconv_ = nullptr;
     float *rec_in_ = nullptr, *rec_conv_ = nullptr, *rec_ab_ = nullptr;
     size_t gs_floats_ = 0;
@@ -282,7 +282,7 @@ private:
     std::set<uint64_t> nocapture_;   // shapes whose graph found no device memory: they run direct
     float* logits_ = nullptr;                // [kRows][V]
     float* lp_ = nullptr;
-    float* tap_ = nullptr;                   // [kRows][E] the last window's rows' final normed states
+    float* tap_ = nullptr;                   // [kWorkRows][E] the last window's rows' final normed states
     float* h_last_ = nullptr;                // [E] the state of the row before mtp_next_
     int64_t win_pos_ = 0;                    // the last window's first position and rows (0 rows: settled)
     int win_rows_ = 0;
