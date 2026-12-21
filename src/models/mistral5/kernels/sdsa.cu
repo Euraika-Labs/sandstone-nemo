@@ -162,8 +162,7 @@ __device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], 
     auto pair = [=](uint32_t w, int offset) {
         // Adjacent lanes use opposite halves of the same word. Select before the software FP8 conversion.
         const uint32_t word = __shfl_sync(0xffffffffu, w, src + offset);
-        const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(word >> ((lane & 1) * 16)), __NV_E4M3);
-        return static_cast<uint32_t>(h.x) | (static_cast<uint32_t>(h.y) << 16);
+        return bk::turing_e4m3_pair(word >> ((lane & 1) * 16));
     };
 #pragma unroll
     for (int k = 0; k < 2; ++k) {

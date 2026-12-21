@@ -24,6 +24,8 @@ if(TARGET dense)
   endforeach()
 endif()
 
+add_executable(turing_e4m3_pair EXCLUDE_FROM_ALL tests/kernels/turing/e4m3_pair.cu)
+target_include_directories(turing_e4m3_pair PRIVATE src include)
 add_executable(turing_exl3_parity EXCLUDE_FROM_ALL tests/kernels/exl3_gpu_parity.cpp)
 target_include_directories(turing_exl3_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(turing_exl3_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})
