@@ -26,13 +26,25 @@ __device__ __forceinline__ void e2m1x8_f16x2(uint32_t w, uint32_t (&d)[4]) {
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(w));
 #endif
 }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+// Place the low two E4M3 magnitudes in half lanes with bias 15 instead of 7. Scaling by 2^8 is
+// exact even for subnormals. Restore signs after the multiply and canonicalize both NaN encodings.
+__device__ __forceinline__ uint32_t turing_e4m3_pair(uint32_t w) {
+    const uint32_t bytes = __byte_perm(w, 0, 0x4140);
+    const uint32_t mag = bytes & 0x007f007fu;
+    const uint32_t bits = mag << 7;
+    const __half2_raw h = __hmul2(*reinterpret_cast<const __half2*>(&bits), __float2half2_rn(256.0f));
+    const uint32_t value = uint32_t(h.x) | (uint32_t(h.y) << 16) | ((bytes & 0x00800080u) << 8);
+    const uint32_t nan = __vcmpeq2(mag, 0x007f007fu);
+    return (value & ~nan) | (0x7fff7fffu & nan);
+}
+#endif
+
 // the two halves of a word as two f16 pairs of E4M3 codes, exactly (read in place)
 __device__ __forceinline__ void e4m3x4_f16x2(uint32_t w, uint32_t& lo, uint32_t& hi) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
-    const __half2_raw a = __nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(w), __NV_E4M3);
-    const __half2_raw b = __nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(w >> 16), __NV_E4M3);
-    lo = static_cast<uint32_t>(a.x) | (static_cast<uint32_t>(a.y) << 16);
-    hi = static_cast<uint32_t>(b.x) | (static_cast<uint32_t>(b.y) << 16);
+    lo = turing_e4m3_pair(w);
+    hi = turing_e4m3_pair(w >> 16);
 #else
     asm("{ .reg .b16 h0, h1; mov.b32 {h0, h1}, %2; cvt.rn.f16x2.e4m3x2 %0, h0; cvt.rn.f16x2.e4m3x2 %1, h1; }"
         : "=r"(lo), "=r"(hi) : "r"(w));

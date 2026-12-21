@@ -107,7 +107,7 @@ class TestCommunityCalibrate(unittest.TestCase):
 
 
 class TestServeSoak(unittest.TestCase):
-    def _start_server(self, hang_chat=False):
+    def _start_server(self, hang_chat=False, truncate=False):
         unblock = threading.Event()
 
         class Handler(BaseHTTPRequestHandler):
@@ -151,7 +151,10 @@ class TestServeSoak(unittest.TestCase):
                     payload = (
                         'data: {"type":"content_block_delta","delta":{"text":"ok"}}\n\n'
                         'data: {"type":"message_delta","usage":{"output_tokens":1}}\n\n'
+                        'data: {"type":"message_stop"}\n\n'
                     ).encode()
+                if truncate:
+                    payload = payload.rsplit(b'data:', 1)[0]
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Content-Length", str(len(payload)))
@@ -165,6 +168,80 @@ class TestServeSoak(unittest.TestCase):
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
         return srv, unblock, f"http://127.0.0.1:{srv.server_port}"
+
+    def test_stream_requires_protocol_end_even_after_usage(self):
+        for truncate in (True, False):
+            srv, _, base = self._start_server(truncate=truncate)
+            try:
+                for kind in ("openai", "anthropic"):
+                    q = soak.Req(kind, "chat")
+                    soak.stream(base, q, "test", 8)
+                    self.assertEqual(q.tokens, 1)
+                    self.assertEqual(soak.is_bad(q), truncate, (kind, q.err))
+            finally:
+                soak._SERVED.pop(base, None)
+                srv.shutdown()
+                srv.server_close()
+
+    def test_stream_latency_separates_first_text_from_gaps_within_each_request(self):
+        a, b = soak.Req("openai", "chat"), soak.Req("anthropic", "chat")
+        a.t0, a.chunks = 0, [3, 3.125, 3.625]
+        b.t0, b.chunks = 10, [11]
+        stats = soak.stream_latency([a, b, soak.Req("openai", "waiting")])
+        self.assertEqual(stats["first_text_ms"], {"n": 2, "p50": 1000, "p95": 3000, "p99": 3000, "max": 3000})
+        self.assertEqual(stats["chunk_gap_ms"], {"n": 2, "p50": 125, "p95": 500, "p99": 500, "max": 500})
+        self.assertEqual(soak.stream_latency([b])["chunk_gap_ms"], {"n": 0})
+
+    def test_waiting_for_first_text_is_not_a_stalled_decode(self):
+        a, b, c = [soak.Req("openai", tag) for tag in ("chat", "near", "cancel")]
+        a.last = b.last = c.last = 0
+        c.chunks = [0]
+        b.progress(50, 95)
+        b.progress(50, 100)  # a repeated figure is not progress
+        self.assertEqual(soak.silence([a, b, c], 101, 90), {"waiting_first": ["chat"], "stuck": ["cancel"]})
+        self.assertEqual(soak.silence([b], 186, 90)["waiting_first"], ["near"])
+
+    def test_recovered_decode_stall_excludes_time_to_first_text(self):
+        q = soak.Req("openai", "chat")
+        q.t0 = 0
+        q.chunks = [200, 290]
+        self.assertFalse(soak.stalled_decode(q, 90))
+        q.ended_at = 381
+        self.assertTrue(soak.stalled_decode(q, 90))  # late terminal event without another chunk
+        q.ended_at = 383
+        q.chunks.extend([381, 382])
+        self.assertTrue(soak.stalled_decode(q, 90))
+
+    def test_queued_overflow_requires_context_error_before_output(self):
+        for kind in ("openai", "anthropic"):
+            for message, bad in [("request exceeds the context window: prompt", False), ("invalid model", True)]:
+                event = {"error": {"type": "invalid_request_error", "message": message}}
+                if kind == "anthropic":
+                    event["type"] = "error"
+                reply = mock.MagicMock(status=200)
+                reply.__iter__.return_value = [("data: " + json.dumps(event) + "\n").encode()]
+                q = soak.Req(kind, "over")
+                q.expect = 400
+                with mock.patch.object(soak, "served_model", return_value="test"), \
+                        mock.patch.object(soak.http.client, "HTTPConnection") as conn:
+                    conn.return_value.getresponse.return_value = reply
+                    soak.stream("http://localhost", q, "test", 8)
+                self.assertEqual(soak.is_bad(q), bad, (kind, q.err))
+                q.chunks.append(1)
+                self.assertTrue(soak.is_bad(q))
+                q.expect = 200
+                self.assertTrue(soak.is_bad(q))
+
+    def test_intermediate_failure_summary_omits_response_bodies_and_live_requests(self):
+        failed = soak.Req("openai", "chat")
+        failed.done, failed.status, failed.err = True, 503, "response body"
+        disconnected = soak.Req("anthropic", "near")
+        disconnected.done, disconnected.err = True, "network error"
+        expected = soak.Req("anthropic", "over")
+        expected.done, expected.status, expected.expect = True, 400, 400
+        live = soak.Req("openai", "chat")
+        self.assertEqual(soak.failure_counts([failed, disconnected, expected, live]),
+                         {"chat/openai/503": 1, "near/anthropic/transport": 1})
 
     def test_is_bad_flags_hung_and_unsuccessful_requests(self):
         q = soak.Req("openai", "chat")
@@ -207,6 +284,45 @@ class TestServeSoak(unittest.TestCase):
             soak._SERVED.pop(base_hang, None)
             srv_hang.shutdown()
             srv_hang.server_close()
+
+    def test_soak_requires_recovery_after_drain(self):
+        srv, _, base = self._start_server()
+        original = soak.http_json
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                out = Path(d) / "out.jsonl"
+                a = argparse.Namespace(base=base, secs=0.1, pgid=0, out=str(out), images=False,
+                                       seed=1, sample_s=1, stuck_s=90)
+                for status, rows, expected in [(200, [{"is_processing": False}], True),
+                                               (200, [{"is_processing": True}], False),
+                                               (503, [], False)]:
+                    def http(url, path, *args, **kwargs):
+                        if path == "/slots" and kwargs.get("timeout") == 20 and threading.current_thread() is threading.main_thread():
+                            return status, rows
+                        return original(url, path, *args, **kwargs)
+                    with mock.patch.object(soak, "http_json", http), contextlib.redirect_stdout(io.StringIO()):
+                        rc = soak.run_soak(a, grace_s=2, final_sleep_s=0)
+                    result = json.loads(out.read_text().splitlines()[-1])
+                    self.assertEqual(result["slots_recovered"], expected)
+                    self.assertEqual(result["passed"], expected)
+                    self.assertEqual(rc, int(not expected))
+        finally:
+            soak._SERVED.pop(base, None)
+            srv.shutdown()
+            srv.server_close()
+
+    def test_soak_respects_fixed_stream_limit(self):
+        a = argparse.Namespace(base="http://localhost", secs=0.15, streams=1, pgid=0, out="",
+                               images=False, seed=1, sample_s=1, stuck_s=90)
+        with mock.patch.object(soak, "http_json", return_value=(200, [{"is_processing": False}])), \
+                mock.patch.object(soak, "sample_system", return_value={}), \
+                mock.patch.object(soak, "long_text", return_value="test"), \
+                mock.patch.object(soak, "stream") as stream, \
+                mock.patch.object(soak.random.Random, "uniform", return_value=0.01), \
+                contextlib.redirect_stdout(io.StringIO()):
+            # No worker marks its request done, so no other request may start.
+            self.assertEqual(soak.run_soak(a, grace_s=0, post_stop_s=0, final_sleep_s=0), 1)
+            self.assertEqual(stream.call_count, 1)
 
     def test_run_soak_returns_nonzero_on_hang_and_closes_log(self):
         srv_hang, unblock, base_hang = self._start_server(hang_chat=True)

@@ -152,7 +152,9 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     stop_ = r.stop ? &r.stop : nullptr;
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
-    m_.draft_ctx(r.tokens, r.n_tokens, -1, stream_);   // the prompt's tokens the draft vocabulary lacks
+    // A scheduling turn is not a new prompt chunk: select the draft rows once for the whole chunk.
+    if (r.prepare_tokens != 0)
+        m_.draft_ctx(r.tokens, r.prepare_tokens < 0 ? r.n_tokens : r.prepare_tokens, -1, stream_);
     int done = 0;
     bool windows = false;
     for (int t0 = 0; t0 < r.n_tokens;) {
@@ -173,6 +175,18 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         t0 += n;
         done = t0;
+        // Commit the turn while its expert choices are still the pending window, before a batch replaces the log.
+        const bool park = t0 < r.n_tokens && r.yield && r.yield->requested && r.yield->requested(t0, kRows);
+        if ((park || (r.prepare_tokens >= 0 && r.between && t0 == r.n_tokens)) && !settle(r.pos + t0, err))
+            return {model::Status::Error, "mistral5: " + err};
+        if (park) {
+            head_rows_ = 0;
+            if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the prompt failed"};
+            if (r.progress) r.progress(t0);
+            stale_ = false;
+            r.yield->tokens = t0;
+            return {};
+        }
         if (r.progress && (n > kRows || t0 % (64 * kRows) == 0 || t0 == r.n_tokens)) {
             cudaStreamSynchronize(stream_);
             r.progress(t0);

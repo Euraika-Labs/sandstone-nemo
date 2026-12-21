@@ -332,6 +332,7 @@ class Mistral5(Dialect):
     name = "mistral5"
     uses_template_source = False
     stop_texts = (EOS,)
+    reply_opens_thinking = True
     reasoning_close = THINK_END
     reasoning_ban = THINK
     call_newlines = 0

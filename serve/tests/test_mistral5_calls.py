@@ -71,6 +71,80 @@ class Base(unittest.TestCase):
         return reasoning, content, [(names[i], args[i]) for i in sorted(names)], finish
 
 
+class ThinkingPass(unittest.TestCase):
+    """The engine checks a soft stop only between windows. Compare the exact ids used to continue."""
+
+    def reply(self, text, *, width=3, cap=256, budget=None, room=None, cancel_at=None, split=False):
+        import threading
+        from serve.prompt import CTX_SLACK, PromptText
+
+        tok, dialect, cancel = Tok(), Mistral5(), threading.Event()
+        prompt = tok.encode("Ask")
+        script = tok.encode(text, parse_special=not split) + tok.encode(EOS, parse_special=True)
+        close = tok.encode(dialect.reasoning_close, parse_special=True)
+        answer = tok.encode("OK" + EOS, parse_special=True)
+        passes = []
+
+        class WindowEngine(MockEngine):
+            def generate(self, ids, max_new, sampling, cancel, session=None, stop_soon=None):
+                if isinstance(ids, PromptText):
+                    ids, max_new = ids.resolve(max_new, self.max_context)
+                    yield None
+                prefix = ids[len(prompt):]
+                passes.append((max_new, prefix))
+                if prefix == script[:len(prefix)]:
+                    rest = script[len(prefix):]
+                else:
+                    assert prefix == script[:len(prefix) - len(close)] + close
+                    rest = answer
+                for i, t in enumerate(rest[:max_new]):
+                    if cancel.is_set() or (i % width == 0 and stop_soon.is_set()):
+                        return
+                    if cancel_at == i + 1:
+                        cancel.set()
+                    yield t
+
+        ctx = (room or 8192) + len(prompt) + CTX_SLACK
+        svc = Service(WindowEngine(tok, "x", max_context=ctx), tok, dialect.template(""), dialect=dialect)
+        req = {} if budget is None else {"reasoning_budget_tokens": budget}
+        ids = PromptText(tok, "Ask", clip=room is not None)
+        events = list(svc.run(ids, True, None, cap, req, cancel))
+        content = "".join(e.text for k, e in events if k == "event" and e.kind == "content")
+        return passes, content, events[-1][1]["finish"]
+
+    def test_auto_and_explicit_budget_hold_identical_ids_across_windows(self):
+        tok = Tok()
+        for budget, limit in ((None, 128), (127, 127), (130, 128)):
+            expected = tok.encode("[THINK]" + "ab" * 100, parse_special=True)[:limit] + tok.encode("[/THINK]", parse_special=True)
+            for width in (1, 2, 3, 4):
+                with self.subTest(budget=budget, width=width):
+                    passes, content, finish = self.reply("[THINK]" + "ab" * 100, width=width, budget=budget)
+                    self.assertEqual(passes, [(limit, []), (256 - len(expected), expected)])
+                    self.assertEqual((content, finish), ("OK", "stop"))
+
+    def test_clip_uses_actual_room_even_when_the_asked_budget_would_fit(self):
+        for width in (1, 3, 4):
+            with self.subTest(width=width):
+                passes, content, finish = self.reply("[THINK]" + "ab" * 200, width=width, cap=4096, room=254, budget=160)
+                self.assertEqual(passes[-1][1], Tok().encode("[THINK]" + "ab" * 63 + "[/THINK]", parse_special=True))
+                self.assertEqual((passes[-1][0], content, finish), (126, "OK", "stop"))
+
+    def test_early_close_plain_answer_and_split_tags_continue_without_insertion(self):
+        for text, answer, split in (("[THINK]a[/THINK]abcdef", "abcdef", False), ("abcdef", "abcdef", False),
+                                    ("[THINK]a[/THINK]abcdef", "abcdef", True)):
+            with self.subTest(text=text, split=split):
+                passes, content, finish = self.reply(text, budget=4, split=split)
+                self.assertEqual((content, finish), (answer, "stop"))
+                self.assertEqual(passes[0][0], 4)
+                for _, prefix in passes:
+                    self.assertEqual(prefix, Tok().encode(text, parse_special=not split)[:len(prefix)])
+
+    def test_opt_out_and_cancellation(self):
+        self.assertEqual(self.reply(ANSWER, budget=0, room=256), ([(256, [])], "It is 4.", "stop"))
+        passes, _, finish = self.reply("[THINK]abcdef", budget=4, cancel_at=4)
+        self.assertEqual((len(passes), finish), (1, "cancel"))
+
+
 class Replies(Base):
     MSG = [{"role": "user", "content": "weather in Paris and the time?"}]
 

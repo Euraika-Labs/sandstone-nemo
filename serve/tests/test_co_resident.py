@@ -528,6 +528,25 @@ class QueueLimits(Base):
 class QueueFullTests(QueueLimits):
     MAX_QUEUE = 1
 
+    def test_full_loaded_model_keeps_the_next_generation_in_the_bounded_queue(self):
+        svc = self.svcs["A"]
+        self.router.current = svc
+        svc.engine.batch = 2
+        first, second, waiting, extra = [self.router.join(svc, generation=True) for _ in range(4)]
+        try:
+            self.assertTrue(self.router.wait(first, 0))
+            self.assertTrue(self.router.wait(second, 0))
+            self.assertFalse(self.router.wait(waiting, 0.05))
+            self.assertEqual(self.queued(), ["A"])
+            self.assertEqual(self.router.refused["full"], 1)
+            self.router.leave(first)
+            self.assertTrue(self.router.wait(waiting, 2))
+        finally:
+            for turn in (first, second, waiting, extra):
+                self.router.leave(turn)
+        self.assertEqual(self.router.running, 0)
+        self.assertEqual(self.queued(), [])
+
     def test_a_full_queue_answers_429_with_retry_after_in_each_api_s_shape(self):
         running, replies = self.hold_a()
         waiting = self.chat_later("B", replies)
@@ -556,6 +575,17 @@ class QueueFullTests(QueueLimits):
 
 class QueueTimeoutTests(QueueLimits):
     TIMEOUT = 0.4
+
+    def test_busy_loaded_model_also_observes_queue_timeout(self):
+        running, _ = self.hold_a()
+        try:
+            status, text, headers = self.raw("/v1/chat/completions", {**ROUTES["/v1/chat/completions"], "model": "A"})
+            self.assertEqual((status, headers.get("Retry-After")), (503, "5"))
+            self.assertEqual(json.loads(text)["error"]["code"], "queue_timeout")
+            self.assertEqual(self.queued(), [])
+        finally:
+            self.engines["A"].release.set()
+            running.join(10)
 
     def test_a_wait_past_the_timeout_answers_503_with_retry_after(self):
         running, _ = self.hold_a()

@@ -507,19 +507,18 @@ class ServiceCore:
         the bare close."""
         return max_new - self.answer_reserve(max_new) - self.wrap_up_cost() >= 1
 
-    def answer_budget(self, req, max_new: int, budget: int | None) -> int | None:
-        """Limit thinking to leave answer space; an explicit non-positive request budget opts out. The wrap-up written
-        at the limit is the thinking's: it comes out of the thinking's share, so the answer keeps its whole reserve."""
-        reserve = self.answer_reserve(max_new)
-        if not reserve:
-            return budget
-        request_budget = self.reasoning_budget(req, use_default=False)
-        # None also means an absent field: distinguish it from an explicit opt-out.
+    def budget_opt_out(self, req) -> bool:
+        """A non-positive request budget disables even the automatic answer reserve."""
         req = req if isinstance(req, dict) else {}
         thinking = req.get("thinking")
         explicit = any(req.get(k) is not None for k in ("reasoning_budget_tokens", "thinking_budget_tokens", "reasoning_budget")) \
             or isinstance(thinking, dict) and thinking.get("budget_tokens") is not None
-        if explicit and request_budget is None:
+        return explicit and self.reasoning_budget(req, use_default=False) is None
+
+    def answer_budget(self, req, max_new: int, budget: int | None) -> int | None:
+        """Limit thinking to leave answer space. The wrap-up comes out of the thinking's share."""
+        reserve = self.answer_reserve(max_new)
+        if not reserve or self.budget_opt_out(req):
             return budget
         room = max_new - reserve
         if self.wrap_up_fits(max_new):

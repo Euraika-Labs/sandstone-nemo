@@ -350,6 +350,9 @@ class PassesRate(unittest.TestCase):
         self.assertEqual(timings["decode_windows"], 5)
         self.assertEqual(timings["decode_window_tokens"], 20 + second)
         r = svc.metrics()["requests"][0]
+        self.assertEqual((r["drafts_offered"], r["drafts_accepted"]), (16, 0))
+        self.assertEqual(svc.accounting.prom.snapshot()["drafts_offered"], 16)
+        self.assertEqual(engine.last["drafts_offered"], 0)  # the engine record is still per pass
         # 20 tokens in 200 ms, then the rest at 1 ms each: every pass's tokens over every pass's time
         self.assertEqual(r["decode_tok_s"], round((20 + second) / ((200 + second) / 1000), 1))
         self.assertLess(r["decode_tok_s"], 1000)

@@ -93,6 +93,18 @@ class UnitPrometheus(unittest.TestCase):
         self.assertEqual(counts, [1, 2, 2, 3])
         self.assertAlmostEqual(total, 2.55)
 
+    def test_long_prompt_latencies_have_finite_buckets(self):
+        stats = PromStats()
+        for sec in (124, 277, 667, 1783):
+            stats.record(finish="stop", ttft_s=sec, duration_s=sec + 8, decode_ms=8000, output_tokens=256,
+                         drafts_offered=None, drafts_accepted=None)
+        for name in ("ttft", "e2e"):
+            bounds, counts, _, count = stats.snapshot()[name]
+            self.assertEqual(tuple(sorted(set(bounds))), bounds)
+            self.assertEqual(count, 4)
+            self.assertEqual([counts[bounds.index(x)] for x in (60, 180, 300, 900, 1800)], [0, 1, 2, 3, 4])
+            self.assertEqual(counts[-1], count)
+
     def test_label_escaping(self):
         p = PromStats().snapshot()
         m = {"engine": {"model": 'a"b\\c\nd', "max_context": 4096}, "live": {"state": "idle"}, "totals": {}}

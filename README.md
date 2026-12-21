@@ -4,11 +4,28 @@
 
 [Measurements](#measurements) · [Linux quick start](#linux-quick-start) · [Validation](#validation-and-limitations) · [Contributing](CONTRIBUTING.md) · [Support](SUPPORT.md)
 
-On two **Quadro RTX 6000** cards, four simultaneous chat requests delivered **127.3 output tokens/s combined** over HTTPS. One request with 261,888 input tokens also worked, but reading that prompt took **29 min 43 s**. Those are different workloads: short-prompt throughput does not predict long-prompt latency.
+On two **Quadro RTX 6000** cards, the SM75 engine averaged **74.7 decode tokens/s** on a single conversation, up from 57.6 with the previous FP8 conversion. This measures generation after prompt processing, not HTTP throughput or sustained service capacity.
 
 ## Measurements
 
-Euraika Labs, 20 December 2026. All tables use the MXFP4 Nano Preview pack. The RTX tests used the original Turing Quadro RTX 6000, not RTX 6000 Ada. The two 24 GB cards exposed 45 GiB combined. We used Linux, CUDA 13, driver 580.159.03 and peer mode. Power limits were not recorded. These measurements describe the tested binaries, not guaranteed performance or a controlled comparison with other engines.
+### SM75 paired FP8 conversion
+
+The new kernel converts two E4M3 values to FP16 together. We compared it with the preceding SM75 build, which already selects the required pair before conversion. Both used the same MXFP4 Nano Preview pack, fixed expert placement, MTP (`--spec 3`) and two Turing Quadro RTX 6000 cards at **250 W per card** on Linux (CUDA 13.0.88, driver 620.70.06).
+
+Each `basalt-bench` run used the `conv` fixture, seed 31415 and 1,200 output tokens. The four runs below are in execution order. Each took 654 decode windows and accepted 547 of 997 draft tokens.
+
+| Run | Conversion | Decode tok/s | ms/window | Passes/s |
+|:--|:--|--:|--:|--:|
+| A1 | Previous | 58.26 | 31.49 | 31.75 |
+| B1 | Paired | 73.81 | 24.86 | 40.23 |
+| B2 | Paired | 75.60 | 24.27 | 41.20 |
+| A2 | Previous | 56.85 | 32.27 | 30.99 |
+
+The mean decode rate increased **29.8%** on this fixture. In a separate engine test with 3,072 input tokens, the paired build read 228.8 and 241.0 input tok/s and generated 65.4 and 66.6 output tok/s. CPU load varied between runs. Neither result predicts four-client throughput or latency at 256K.
+
+### Earlier builds
+
+Euraika Labs, 20 December 2026. The historical tables below use the MXFP4 Nano Preview pack. The RTX tests used the original Turing Quadro RTX 6000, not RTX 6000 Ada. The two 24 GB cards exposed 45 GiB combined. We used Linux, CUDA 13, driver 580.159.03 and peer mode. Power limits were not recorded. These measurements describe the tested binaries, not guaranteed performance or a controlled comparison with other engines.
 
 ### Four concurrent chats · two Quadro RTX 6000s
 
@@ -83,7 +100,8 @@ uv sync --locked
 cmake -S . -B build-nemo -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_ARCHITECTURES=75 -DBASALT_MODELS=mistral5 \
   -DSANDSTONE_TURING_VISION_FP16=ON -DBASALT_PYTHON_ENV=OFF -DBUILD_TESTING=OFF
-ninja -C build-nemo -j6 basalt turing_mtp_top_prob turing_mistral5_sdsa
+ninja -C build-nemo -j6 basalt turing_e4m3_pair turing_mtp_top_prob turing_mistral5_sdsa
+build-nemo/turing_e4m3_pair
 build-nemo/turing_mtp_top_prob
 build-nemo/turing_mistral5_sdsa
 ```
@@ -111,7 +129,9 @@ Keep this example on loopback. Configure authentication before allowing remote a
 - **Sampler:** 60 CPU-reference cases passed on each T4, including ties and mapped IDs. The sparse attention parity test passed on both RTX cards.
 - **Single stream:** 1,536/1,536 greedy tokens matched a one-token reference with the drafter loaded and expert placement frozen. Plain `--spec 0` may change placement and rounding.
 - **Four streams:** all four raw completion texts and all 1,023 captured batch token IDs matched the reference. Chat with automatic thinking limits sometimes differed. Full BF16 quality parity has not been established.
-- **Python server:** on macOS with Python 3.13 and Pillow 13, `uv run --locked --all-groups python -m pytest serve/tests` reported 2,638 passed, 0 failed and 28 skipped, with 5,648 passing subtests. This suite does not establish GPU vision compatibility. Treat this as a text inference preview.
+- **Paired conversion:** all 65,536 E4M3 byte pairs matched the CPU and CUDA references bit for bit on each RTX card. All 30 indexer hashes matched the previous build. Separate greedy checks matched across the tested short, 3,072-token and four-request workloads.
+- **Serving:** long prompts can yield to a shorter request or a reply resuming after its thinking budget. [Queue limits](docs/configuration/models.md) also apply when all generation slots are busy. Earlier stress tests hit a temperature guard, queue timeouts and a long streaming pause. A targeted resume test passed after the scheduler change; sustained stability remains unverified.
+- **Python server:** on macOS with Python 3.13, `uv run --locked --group test python -m pytest -q serve/tests tools/test_tools_fixes.py` reported 2,677 passed and 28 skipped, with 5,687 passing subtests. This suite does not establish GPU vision compatibility. Treat this as a text inference preview.
 
 <details>
 <summary>Tested executable SHA-256 fingerprints</summary>

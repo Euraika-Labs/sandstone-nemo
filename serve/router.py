@@ -8,7 +8,7 @@ mixed traffic cannot starve or thrash:
     arrivals for it queue behind that request.
   * The first queued request whose model is not loaded decides the next swap. It starts when the models it ends have
     finished their running requests.
-  * A loaded model takes all the requests queued for it at that moment, in one batch.
+  * A loaded model takes the requests queued for it in one batch. With queue limits, generations take only free slots.
   * A failed load fails that batch with the load's error and the queue moves on; the next request for it tries again.
 With one model loaded at a time, every waiting request for another model needs the loaded one gone, so a request waits
 whenever another does.
@@ -324,7 +324,7 @@ class Router(RouterStatus):
                 turn.state, turn.error = FAILED, ServerPaused("the server is paused; POST /wake to serve requests again")
             elif self.slept or self._sleep_control:
                 turn.state, turn.error = FAILED, GpuBusy("GPU control is held; POST /wake before using the model")
-            elif not self._held_back(svc) and not any(t.svc is svc for t in self.queue):
+            elif not self._held_back(svc) and not any(t.svc is svc for t in self.queue) and self._has_room(turn):
                 self._grant(turn)
             elif self.max_queue and sum(t.holds for t in self.queue) >= self.max_queue:
                 self.refused["full"] += 1
@@ -384,7 +384,7 @@ class Router(RouterStatus):
             if turn.state == GRANTED and turn.holds:
                 self.running -= 1
                 self.busy[turn.svc] -= 1
-                if turn.generation and turn.svc in self.pools:
+                if turn.generation:
                     self.in_flight[turn.replica] -= 1
             elif turn.state == WAITING:
                 self.queue.remove(turn)
@@ -725,6 +725,7 @@ class Router(RouterStatus):
                 if turn.prefix in recent:
                     recent.remove(turn.prefix)
                 recent.append(turn.prefix)
+        if turn.generation:
             self.in_flight[turn.replica] += 1
         turn.state = GRANTED
         self.running += bool(turn.holds)
@@ -745,12 +746,19 @@ class Router(RouterStatus):
         batch = getattr(getattr(replica, "engine", None), "batch", 0)
         return batch if isinstance(batch, int) and batch > 0 else 1
 
+    def _has_room(self, turn: Turn) -> bool:
+        """With limits set, keep overflow in the timed router queue, not the engine's slot queue."""
+        return (not turn.generation or not (self.max_queue or self.queue_timeout)
+                or any(self.in_flight[r] < self._replica_slots(r) for r in self.replicas_for(turn.svc)))
+
     def _grant_batch(self, svc) -> None:
-        """Every queued request for `svc` goes now. Caller holds the lock."""
+        """Grant queued turns up to the model's available capacity. Caller holds the lock."""
         for turn in [t for t in self.queue if t.svc is svc]:
+            if not self._has_room(turn):
+                continue
             self.queue.remove(turn)
             self._grant(turn)
-        self.cv.notify_all()
+            self.cv.notify_all()
 
     def _fail_batch(self, svc, error: Exception) -> None:
         for turn in [t for t in self.queue if t.svc is svc]:

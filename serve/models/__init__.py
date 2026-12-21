@@ -37,6 +37,7 @@ class Dialect:
     vision_layers_key = ""                  # metadata for encoders stored with the text tensors instead of vision/mmproj
     effort_turn = ""                        # a trailing turn that states the reasoning effort ("{}" for its text)
     marked_controls: tuple[str, ...] = ()   # control tokens the reply parser reads by id, as the Detokenizer's marks
+    reply_opens_thinking = False            # the reply can start with a reasoning opener while the parser is in content
     thinks_in_blocks = False                # its thinking is a block of its reply: the grammar is told when it is off
     closes_message_for_call = False         # a reply of messages: a forced call after an open text message first closes it
     grammar_bans_thinking = False           # thinking off: a request's grammar is told, so its think tag never opens

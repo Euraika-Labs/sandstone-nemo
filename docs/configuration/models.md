@@ -133,7 +133,9 @@ Clients wait through a swap; they do not get a 503 for it. A streamed response s
 
 ## Queue limits
 
-Requests that wait for their model's turn (a swap, or a model that must finish first) queue without a limit by default.
+By default, requests wait without a limit for a model swap or a free generation slot. With either limit set, requests
+for a loaded model also stay in the router queue while all its generation slots are busy. Replicas contribute their
+own slot counts. These limits do not reserve KV memory or set a deadline on a running request.
 
 - `max-queue` (server section or command line) is the most requests waiting. One more is answered at once with a `429` and
   `Retry-After`.

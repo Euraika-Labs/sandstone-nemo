@@ -180,7 +180,7 @@ class EngineSlots:
 
     YIELDS_MAX = 2   # times one prompt read may give way to a shorter waiting one
 
-    def _take_control(self, cancel, plen: int, after_epoch: int | None = None):
+    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, *, stamps=None):
         """Wait for the control lines, yielding None heartbeats; False when cancelled. `after_epoch`: this read gave
         way. Requests under half its length pass it; longer ones wait for it, so long reads do not take turns."""
         entry = [plen, int(after_epoch is not None)]
@@ -192,6 +192,9 @@ class EngineSlots:
             return not entry[1] and any(e[1] and e[0] < plen * 2 for e in self.wait_lens)
         with self.slot_cv:
             self.waiting += 1
+            # Only the same request can carry a live slot stamp across a generation boundary.
+            if stamps and self.slot_hint(stamps) is not None:
+                entry.extend(stamps["last_slot"])
             self.wait_lens.append(entry)
         beat = time.monotonic()
         acquired = False
@@ -251,12 +254,18 @@ class EngineSlots:
                     and getattr(self, "admitting", 0) == 0 and len(self.admission) == 0
                     and not getattr(self.admission, "room", None))
 
-    def _shorter_waiting(self, plen: int, free: int = 1) -> bool:
+    def _shorter_waiting(self, plen: int, free: int = 1, *, resume_only: bool = False) -> bool:
         """A waiting prompt under half this length is worth giving way to, when `free` slots are free (the one it
         will run in, and the one the read waits in if it holds none yet)."""
         with self.slot_cv:
-            return (sum(1 for b in self.slot_busy if not b) >= free and
-                    any(e[0] * 2 <= plen for e in self.wait_lens))
+            if sum(1 for b in self.slot_busy if not b) < free:
+                return False
+            for entry in self.wait_lens:
+                if entry[0] * 2 > plen:
+                    continue
+                if not resume_only or (len(entry) > 2 and self.slot_hint({"last_slot": entry[2:]}) is not None):
+                    return True
+            return False
 
     def _hold(self, slot: int, count: int, *, cancelled: bool = False) -> None:
         """`slot` now holds `count` tokens (the epoch moves: what a prompt's held prefix said of it is stale)."""
